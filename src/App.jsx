@@ -88,7 +88,7 @@ export default function App() {
   const [isPadActive, setIsPadActive] = useState(false);
   
   const [isProMode, setIsProMode] = useState(false);
-  const [sensitivity, setSensitivity] = useState(1.0);
+  const [sensitivity, setSensitivity] = useState(75);
   const isProModeRef = useRef(isProMode);
 
   const [errorMsg, setErrorMsg] = useState("");
@@ -118,7 +118,9 @@ export default function App() {
   const playbackRafRef = useRef(null);
 
   const perfectStreakRef = useRef({ noteNum: null, startTime: null, lastUpdateTime: null });
-  const achievementEffectRef = useRef({ active: false, isPro: false, startTime: 0 });
+  const achievementEffectRef = useRef({ active: false, isPro: false, startTime: 0, particles: [] });
+  // ★ 新增：追蹤目前被按壓的音符
+  const pressedNoteRef = useRef(null);
 
   const currentScale = keys[selectedKeyIndex].notes;
 
@@ -131,7 +133,9 @@ export default function App() {
 
   useEffect(() => {
     if (micGainNodeRef.current && audioContextRef.current) {
-        micGainNodeRef.current.gain.setTargetAtTime(sensitivity, audioContextRef.current.currentTime, 0.1);
+        // 將 0~100 的數值轉換成 Web Audio 的放大倍數 (約 0.2 倍到 3.0 倍)
+        const actualGain = 0.2 + (sensitivity / 100) * 2.8;
+        micGainNodeRef.current.gain.setTargetAtTime(actualGain, audioContextRef.current.currentTime, 0.1);
     }
   }, [sensitivity]);
 
@@ -187,8 +191,45 @@ export default function App() {
     }
   };
 
+  // --- 播放成就音效 (Ding!) ---
+  const playDing = () => {
+    if (!audioContextRef.current) return;
+    const ctx = audioContextRef.current;
+    if (ctx.state === 'suspended') ctx.resume();
+    const freqs = [1046.50, 1318.51, 1567.98]; // C6, E6, G6 大調琶音
+    freqs.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0, ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(0.15, ctx.currentTime + 0.02 + i*0.05);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 1.5);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + i*0.05);
+        osc.stop(ctx.currentTime + 1.5 + i*0.05);
+    });
+  };
+
+  // --- 觸發成就特效 (煙火 + 音效) ---
   const triggerAchievementEffect = (isPro) => {
-    achievementEffectRef.current = { active: true, isPro: isPro, startTime: Date.now() };
+    const particles = [];
+    const colors = isPro ? ['#ef4444', '#f59e0b', '#fca5a5', '#ffffff'] : ['#fbbf24', '#fef08a', '#ffffff', '#f59e0b'];
+    for(let i=0; i<60; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 2 + Math.random() * 10;
+      particles.push({
+        x: 0, y: 0,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        color: colors[Math.floor(Math.random() * colors.length)],
+        life: 1.0,
+        decay: 0.01 + Math.random() * 0.02
+      });
+    }
+    achievementEffectRef.current = { active: true, isPro: isPro, startTime: Date.now(), particles };
+    playDing();
   };
 
   const startNote = (noteNum) => {
@@ -224,24 +265,55 @@ export default function App() {
     for (let i = MIN_NOTE; i <= MAX_NOTE; i++) { if (currentScale.includes(noteStrings[i % 12])) diatonicNotes.push(i); }
     const rowHeight = rect.height / diatonicNotes.length;
     const clickedIndex = Math.floor((rect.height - y) / rowHeight);
-    if (clickedIndex >= 0 && clickedIndex < diatonicNotes.length) startNote(diatonicNotes[clickedIndex]);
+    if (clickedIndex >= 0 && clickedIndex < diatonicNotes.length) {
+        // ★ 記錄被按下的音，並重新繪製畫面以產生按壓回饋
+        pressedNoteRef.current = diatonicNotes[clickedIndex];
+        startNote(diatonicNotes[clickedIndex]);
+        drawCanvas();
+    }
   };
-  const handlePointerUpOrLeave = () => stopNote();
+  
+  const handlePointerUpOrLeave = () => {
+      // ★ 釋放按壓狀態並更新畫面
+      if (pressedNoteRef.current !== null) {
+          pressedNoteRef.current = null;
+          drawCanvas();
+      }
+      stopNote();
+  };
 
   const startPad = (keyIndex) => {
     if (!audioContextRef.current) audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
     const ctx = audioContextRef.current;
     if (ctx.state === 'suspended') ctx.resume();
     if (padAudioNodesRef.current) stopPadNode(padAudioNodesRef.current, ctx);
-    const baseNote = 48 + keyIndex; const chordNotes = [baseNote - 12, baseNote, baseNote + 4, baseNote + 7];
+    
+    const baseNote = 48 + keyIndex; 
+    const notesConfig = [
+      { note: baseNote - 12, vol: 1.0 },  // 低八度根音
+      { note: baseNote,      vol: 1.0 },  // 根音
+      { note: baseNote + 7,  vol: 1.0 },  // 完全五度
+      { note: baseNote + 4,  vol: 0.7 },  // 大三度 (凸顯和弦色彩)
+      { note: baseNote + 12, vol: 0.8 }   // 高八度根音 (增加高頻包覆感)
+    ];
+
     const masterGain = ctx.createGain(); masterGain.gain.setValueAtTime(0, ctx.currentTime); masterGain.gain.linearRampToValueAtTime(0.25, ctx.currentTime + 2); 
     const filter = ctx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 600; filter.connect(masterGain); masterGain.connect(ctx.destination);
-    const oscs = chordNotes.flatMap(noteNum => {
+    
+    const oscs = notesConfig.flatMap(config => {
       const osc1 = ctx.createOscillator(); osc1.type = 'sine'; 
       const osc2 = ctx.createOscillator(); osc2.type = 'triangle'; osc2.detune.value = 15; 
-      const freq = frequencyFromNoteNumber(noteNum);
+      const freq = frequencyFromNoteNumber(config.note);
       osc1.frequency.value = freq; osc2.frequency.value = freq;
-      osc1.connect(filter); osc2.connect(filter); osc1.start(ctx.currentTime); osc2.start(ctx.currentTime);
+
+      // ★ 個別控制每個音符的音量
+      const noteGain = ctx.createGain();
+      noteGain.gain.value = config.vol;
+      
+      osc1.connect(noteGain); osc2.connect(noteGain); 
+      noteGain.connect(filter);
+      
+      osc1.start(ctx.currentTime); osc2.start(ctx.currentTime);
       return [osc1, osc2];
     });
     padAudioNodesRef.current = { masterGain, oscs };
@@ -323,10 +395,17 @@ export default function App() {
     // 左側琴鍵區
     const keyWidth = 85; 
     ctx.fillStyle = '#f8fafc'; ctx.fillRect(0, 0, keyWidth, height);
-    ctx.beginPath(); ctx.moveTo(keyWidth, 0); ctx.lineTo(keyWidth, height); ctx.strokeStyle = '#cbd5e1'; ctx.stroke();
 
     diatonicNotes.forEach((noteNum, index) => {
       const y = height - ((index + 1) * rowHeight);
+      
+      // ★ 按壓反饋：背景變暗
+      const isPressed = pressedNoteRef.current === noteNum;
+      if (isPressed) {
+          ctx.fillStyle = '#cbd5e1'; 
+          ctx.fillRect(0, y, keyWidth, rowHeight);
+      }
+
       ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(keyWidth, y); ctx.strokeStyle = '#e2e8f0'; ctx.stroke();
       
       const noteName = noteStrings[noteNum % 12];
@@ -335,33 +414,39 @@ export default function App() {
       const proCount = proAchievements[noteNum.toString()];
       const hasAchievement = (stdCount > 0 || proCount > 0);
 
+      // ★ 按壓反饋：文字與圖示往下偏移 2px
+      const textYOffset = isPressed ? 2 : 0;
+
       ctx.fillStyle = '#475569'; 
       ctx.font = `bold ${Math.max(14, rowHeight * 0.4)}px sans-serif`; 
       ctx.textAlign = 'center'; 
       ctx.textBaseline = 'middle';
 
       if (hasAchievement) {
-        ctx.fillText(`${noteName}${octave}`, keyWidth / 2 - 12, y + rowHeight / 2);
+        ctx.fillText(`${noteName}${octave}`, keyWidth / 2 - 12, y + rowHeight / 2 + textYOffset);
         
         let drawX = keyWidth / 2 + 15; 
         if (proCount && proCount > 0) {
           ctx.font = `${Math.max(12, rowHeight * 0.35)}px sans-serif`;
-          ctx.fillText('🏆', drawX, y + rowHeight / 2 - 8);
+          ctx.fillText('🏆', drawX, y + rowHeight / 2 - 8 + textYOffset);
           ctx.fillStyle = '#b91c1c'; 
           ctx.font = `bold ${Math.max(10, rowHeight * 0.25)}px sans-serif`;
-          ctx.fillText(proCount.toString(), drawX, y + rowHeight / 2 + 8);
+          ctx.fillText(proCount.toString(), drawX, y + rowHeight / 2 + 8 + textYOffset);
           drawX += 24; 
         } else if (stdCount && stdCount > 0) {
           ctx.font = `${Math.max(12, rowHeight * 0.35)}px sans-serif`;
-          ctx.fillText('👑', drawX, y + rowHeight / 2 - 8);
+          ctx.fillText('👑', drawX, y + rowHeight / 2 - 8 + textYOffset);
           ctx.fillStyle = '#b45309'; 
           ctx.font = `bold ${Math.max(10, rowHeight * 0.25)}px sans-serif`;
-          ctx.fillText(stdCount.toString(), drawX, y + rowHeight / 2 + 8);
+          ctx.fillText(stdCount.toString(), drawX, y + rowHeight / 2 + 8 + textYOffset);
         }
       } else {
-        ctx.fillText(`${noteName}${octave}`, keyWidth / 2, y + rowHeight / 2);
+        ctx.fillText(`${noteName}${octave}`, keyWidth / 2, y + rowHeight / 2 + textYOffset);
       }
     });
+    
+    // 重繪右側的區隔線
+    ctx.beginPath(); ctx.moveTo(keyWidth, 0); ctx.lineTo(keyWidth, height); ctx.strokeStyle = '#cbd5e1'; ctx.stroke();
 
     // 畫中央進度光環
     const history = pitchHistoryRef.current;
@@ -399,7 +484,7 @@ export default function App() {
     ctx.rect(keyWidth, 0, width - keyWidth, height);
     ctx.clip();
 
-    // ★ 畫音高軌跡 (瀑布流：最新點永遠貼齊右側)
+    // 畫音高軌跡 (瀑布流：最新點永遠貼齊右側)
     if (history.length > 0) {
         const pointWidth = width / MAX_HISTORY;
         const rightPadding = 80; // 讓最新點往左移一點的距離
@@ -417,7 +502,6 @@ export default function App() {
                 ctx.lineTo(x2, getPitchY(curr.noteNum + (curr.centsOff / 100)));
                 const isPerfect = currentScale.includes(noteStrings[curr.noteNum % 12]) && Math.abs(curr.centsOff) <= PERFECT_TOLERANCE_CENTS;
                 
-                // 粗度改為 7
                 ctx.lineWidth = 7;
                 ctx.strokeStyle = isPerfect ? '#22c55e' : '#ef4444'; 
                 ctx.stroke();
@@ -430,7 +514,6 @@ export default function App() {
             const y = getPitchY(latest.noteNum + (latest.centsOff / 100));
             const isPerfect = currentScale.includes(noteStrings[latest.noteNum % 12]) && Math.abs(latest.centsOff) <= PERFECT_TOLERANCE_CENTS;
 
-            // 前端的圓點半徑也同步調整為 7
             ctx.beginPath(); ctx.arc(x, y, 7, 0, 2 * Math.PI);
             ctx.fillStyle = isPerfect ? '#22c55e' : '#ef4444'; ctx.fill();
             ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2; ctx.stroke();
@@ -478,9 +561,29 @@ export default function App() {
 
         ctx.save();
         ctx.translate(centerX, height / 2 + dY);
+
+        // --- 畫煙火粒子特效 ---
+        const particles = achievementEffectRef.current.particles;
+        if (particles) {
+            particles.forEach(p => {
+                p.x += p.vx;
+                p.y += p.vy;
+                p.vy += 0.2; // 重力
+                p.life -= p.decay;
+
+                if (p.life > 0) {
+                    ctx.globalAlpha = Math.max(0, p.life * alpha); 
+                    ctx.fillStyle = p.color;
+                    ctx.beginPath();
+                    ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+            });
+        }
+        ctx.globalAlpha = Math.max(0, alpha); // 重置透明度給獎盃
+        
         ctx.rotate(rotation);
         ctx.scale(scale, scale);
-        ctx.globalAlpha = alpha;
         
         ctx.font = `80px sans-serif`;
         ctx.textAlign = 'center';
@@ -588,7 +691,7 @@ export default function App() {
         if (audioContextRef.current.state === 'suspended') await audioContextRef.current.resume();
 
         const gainNode = audioContextRef.current.createGain();
-        gainNode.gain.value = sensitivity;
+        gainNode.gain.value = 0.2 + (sensitivity / 100) * 2.8;
         micGainNodeRef.current = gainNode;
 
         analyserRef.current = audioContextRef.current.createAnalyser();
@@ -600,7 +703,7 @@ export default function App() {
         
         pitchHistoryRef.current = [];
         perfectStreakRef.current = { noteNum: null, startTime: null, lastUpdateTime: null };
-        achievementEffectRef.current = { active: false, isPro: false, startTime: 0 };
+        achievementEffectRef.current = { active: false, isPro: false, startTime: 0, particles: [] };
         setIsMicActive(true);
         setErrorMsg("");
       } catch (err) {
@@ -743,7 +846,7 @@ export default function App() {
         >
           <div className="flex justify-between items-center">
             <div className="flex items-center gap-2 overflow-hidden">
-              <h1 className="text-lg font-bold tracking-wide text-slate-700 truncate">音準視覺化</h1>
+              <h1 className="text-lg font-bold tracking-wide text-slate-700 truncate">天下第一準</h1>
               {isUsingLocalFallback ? (
                 <span title="本機離線存檔中" className="shrink-0 flex items-center gap-1 text-[10px] text-slate-400 bg-slate-100 px-1.5 py-0.5 rounded-md"><Save className="w-3 h-3"/> 本機</span>
               ) : user ? (
@@ -788,12 +891,13 @@ export default function App() {
 
             <div className="flex items-center gap-1.5 shrink-0 bg-slate-50 px-2 py-1.5 rounded-lg border border-slate-100">
               <Sliders className="w-3.5 h-3.5 text-slate-400" />
+              <span className="text-[10px] font-bold text-slate-400">靈敏度</span>
               <input 
                 title="調整麥克風靈敏度"
-                type="range" min="0.2" max="3" step="0.1" 
+                type="range" min="0" max="100" step="1" 
                 value={sensitivity} 
                 onChange={(e) => setSensitivity(parseFloat(e.target.value))}
-                className="w-16 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-slate-500" 
+                className="w-14 h-1.5 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-slate-500" 
               />
             </div>
           </div>
